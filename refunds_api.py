@@ -522,7 +522,14 @@ def handle_refunds_reconcile_anchor_api(body_json):
             FROM public.refund r
             JOIN public.payment p ON p.id = r.payment_id AND p.deleted_at IS NULL
             LEFT JOIN public.payment_session ps ON ps.id = p.payment_session_id AND ps.deleted_at IS NULL
-                        LEFT JOIN public."order" o ON o.id = opc.order_id AND o.deleted_at IS NULL
+            LEFT JOIN LATERAL (
+                SELECT opc.order_id
+                FROM public.order_payment_collection opc
+                WHERE opc.payment_collection_id = ps.payment_collection_id AND opc.deleted_at IS NULL
+                ORDER BY opc.created_at
+                LIMIT 1
+            ) oc ON true
+            LEFT JOIN public."order" o ON o.id = oc.order_id AND o.deleted_at IS NULL
             LEFT JOIN public.order_extension oe ON oe.order_id = o.id
             LEFT JOIN public.seller s ON s.id = (o.metadata->>'seller_id')
             LEFT JOIN public.payment_collection pc ON pc.id = ps.payment_collection_id AND pc.deleted_at IS NULL
