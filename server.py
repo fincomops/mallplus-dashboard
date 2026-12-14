@@ -9,7 +9,7 @@ from urllib.parse import urlparse, parse_qs, urlsplit
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from datetime import datetime
-from recon_api import serve_recon_portal, handle_recon_api, handle_order_reconcile_api, handle_order_reconcile_anchor_api, handle_order_level_api
+from recon_api import serve_recon_portal, handle_recon_api, handle_order_reconcile_api, handle_order_reconcile_anchor_api, handle_order_level_api, handle_order_level_statement_upload
 from gateway_fees import serve_gateway_fees_portal, handle_gateway_fees_api
 from ux_targets import serve_ux_targets_portal, handle_ux_targets_api, SECRET as UX_TARGETS_SECRET
 from payout_guard_api import handle_payout_guard_api, SECRET as PAYOUT_GUARD_SECRET
@@ -770,6 +770,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ("/recon/order/api/order-level", "/recon/gcash/api/order-level"):
             status, ct, body, cors = handle_order_level_api(qs)
+            self._send(status, ct, body, cors=cors)
+            return
+        if path in ("/recon/order/api/order-level/statement", "/recon/gcash/api/order-level/statement"):
+            try:
+                j = json.loads(body_raw)
+            except Exception:
+                j = {}
+            status, ct, body, cors = handle_order_level_statement_upload(j)
             self._send(status, ct, body, cors=cors)
             return
 

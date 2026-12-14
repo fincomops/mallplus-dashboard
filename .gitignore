@@ -7,3 +7,6 @@ service_account.json
 
 # UX Scorecard targets config — audit log (local, not versioned)
 ux_targets_audit.jsonl
+
+# Local statement snapshots (uploaded via Order Level)
+recon_statements/

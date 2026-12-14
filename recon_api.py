@@ -1,5 +1,5 @@
 """Reconciliation Portal API — importable module for the MallPlus Dashboard server"""
-import json, csv, io, os
+import json, csv, io, os, re
 import psycopg2.extras
 from datetime import datetime
 
@@ -1512,14 +1512,29 @@ _RECON_HTML = r"""<!DOCTYPE html>
         <option>Partial Refund (Pending Reversal)</option><option>Reversal Failed</option><option>Unmatched</option>
       </select></div>
       <div class="filter-group"><label>Provider</label><select id="olProvider"><option value="">All</option><option>GCash</option><option>Xendit</option><option>Stripe</option></select></div>
+      <div class="filter-group"><label>Settlement statement</label><div style="display:flex;gap:6px;align-items:center">
+        <button class="btn btn-secondary btn-sm" onclick="document.getElementById('olGcashFile').click()">Upload GCash</button>
+        <button class="btn btn-secondary btn-sm" onclick="document.getElementById('olXenditFile').click()">Upload Xendit</button>
+      </div>
+      <input type="file" id="olGcashFile" accept=".csv" style="display:none" onchange="uploadStatement('gcash',this.files[0])">
+      <input type="file" id="olXenditFile" accept=".csv" style="display:none" onchange="uploadStatement('xendit',this.files[0])">
+      </div>
+      <div class="filter-group"><label>Statement status</label><select id="olStmtStatus" onchange="loadOrderLevel(1)">
+        <option value="">All</option><option>Matched</option><option>Cancelled (Reversed)</option>
+        <option>Cancelled (No Reversal)</option><option>Full Refund</option>
+        <option>Full Refund (Pending Reversal)</option><option>Partial Refund</option>
+        <option>Partial Refund (Pending Reversal)</option><option>Reversal Failed</option>
+        <option>Unmatched (no statement)</option>
+      </select></div>
       <div class="filter-group"><label>Search</label><input type="text" id="olSearch" placeholder="Order ID / display id" onkeydown="if(event.key==='Enter')loadOrderLevel(1)"></div>
       <button class="btn btn-primary" onclick="loadOrderLevel(1)">Load</button>
       <button class="btn btn-secondary" onclick="exportOrderLevelCSV()">📥 Export CSV</button>
     </div>
+    <div class="sub" id="olStmtBadge" style="margin:-4px 0 10px">Statement snapshot — not loaded</div>
     <div class="stats" id="olStats"></div>
     <div class="table-wrap" style="max-height:66vh">
       <table><thead id="olHead"></thead>
-        <tbody id="olBody"><tr><td class="loading" colspan="26">Open the tab to load paid orders.</td></tr></tbody>
+        <tbody id="olBody"><tr><td class="loading" colspan="30">Open the tab to load paid orders.</td></tr></tbody>
       </table>
     </div>
     <div class="pagination">
@@ -1529,7 +1544,7 @@ _RECON_HTML = r"""<!DOCTYPE html>
         <button class="btn btn-secondary btn-sm" id="olNext" onclick="loadOrderLevel(olPage+1)">Next →</button>
       </div>
     </div>
-    <p style="color:var(--dim);font-size:11px;margin-top:8px">Paid orders only (captured payment). Match status is derived from the payment provider reference in the portal — load settlement statements on the Reconcile tab for statement-level matching.</p>
+    <p style="color:var(--dim);font-size:11px;margin-top:8px">Paid orders only (captured payment). Upload the GCash/Xendit settlement report above to classify from statement lines as of the stamped time; without a snapshot the tab falls back to DB reference status. Statement Status is the statement-backed result; DB Status is the reference-only view.</p>
   </div>
   <div class="tab-content" id="gateway-tab">
     <p style="color:var(--dim);font-size:13px;margin:0 0 10px">Gateway MDR — platform-cost gateway fees (Xendit / GCash) charged to Fincom, separate from seller fees. Edit any cell below, then click <b>Save changes</b>. Feeds the <b>Gateway MDR</b> column in the Download Board.</p>
@@ -1991,15 +2006,17 @@ var OL_COLS=[
  ['gcash_refund','GCash Refund'],['gcash_net','GCash Net'],['gcash_variance','GCash Var'],
  ['provider','Provider'],['xendit_ref','Xendit Ref'],['xendit_match','Xendit Match'],
  ['xendit_paid','Xendit Paid'],['xendit_refund','Xendit Refund'],['xendit_net','Xendit Net'],
- ['xendit_variance','Xendit Var'],['overall_status','Overall Status'],['rev_statuses','Reversal Status']
+ ['xendit_variance','Xendit Var'],['stmt_status','Statement Status'],['overall_status','DB Status'],
+ ['stmt_amount','Stmt Allocated'],['stmt_variance','Stmt Variance'],['stmt_as_of','Stmt As Of'],['rev_statuses','Reversal Status']
 ];
-var OL_MONEY={paid_amount:1,refund_amount:1,net_expected:1,gcash_paid:1,gcash_refund:1,gcash_net:1,gcash_variance:1,xendit_paid:1,xendit_refund:1,xendit_net:1,xendit_variance:1};
+var OL_MONEY={paid_amount:1,refund_amount:1,net_expected:1,gcash_paid:1,gcash_refund:1,gcash_net:1,gcash_variance:1,xendit_paid:1,xendit_refund:1,xendit_net:1,xendit_variance:1,stmt_amount:1,stmt_variance:1};
 function olFmt(v){ if(v===null||v===undefined||v==='') return '—'; return Number(v).toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 function olParams(page){
   var p=new URLSearchParams();
   var df=document.getElementById('olDateFrom').value; if(df)p.set('date_from',df);
   var dt=document.getElementById('olDateTo').value; if(dt)p.set('date_to',dt);
   var st=document.getElementById('olStatus').value; if(st)p.set('status',st);
+  var ss=document.getElementById('olStmtStatus').value; if(ss)p.set('stmt_status',ss);
   var pr=document.getElementById('olProvider').value; if(pr)p.set('provider',pr);
   var se=document.getElementById('olSearch').value.trim(); if(se)p.set('search',se);
   p.set('page',page||1); p.set('page_size',olPageSize); return p;
@@ -2009,17 +2026,17 @@ function loadOrderLevel(page){
   fetch('/recon/order/api/order-level?'+olParams(page).toString())
    .then(function(r){return r.json();})
    .then(function(d){
-     if(d.error){document.getElementById('olBody').innerHTML='<tr><td colspan="26" class="error">'+esc(d.error)+'</td></tr>';return;}
+     if(d.error){document.getElementById('olBody').innerHTML='<tr><td colspan="30" class="error">'+esc(d.error)+'</td></tr>';return;}
      olRows=d.rows||[]; olTotal=d.total||0; olPage=d.page||page; olLoaded=true;
-     renderOLStats(d.stats||{}); renderOLTable();
+     renderOLStats(d.stats||{}); renderOLTable(); renderStmtBadge(d.statements||{});
      document.getElementById('olInfo').textContent='Showing '+((olPage-1)*olPageSize+1)+'–'+Math.min(olPage*olPageSize,olTotal)+' of '+olTotal;
      document.getElementById('olPrev').disabled=olPage<=1;
      document.getElementById('olNext').disabled=olPage*olPageSize>=olTotal;
    })
-   .catch(function(e){document.getElementById('olBody').innerHTML='<tr><td colspan="26" class="error">'+esc(e.message)+'</td></tr>';});
+   .catch(function(e){document.getElementById('olBody').innerHTML='<tr><td colspan="30" class="error">'+esc(e.message)+'</td></tr>';});
 }
 function renderOLStats(s){
-  var cards=[['Total Orders',s.total_orders||0],['Payments','₱'+fmtNum(s.payments||0)],['Full Refunds',s.full_refunds||0],['Partial Refunds',s.partial_refunds||0],['Cancellations',s.cancellations||0],['Matched in GCash',s.matched_gcash||0],['Not in GCash',s.not_gcash||0],['Xendit Matched',s.xendit_matched||0],['Unmatched Amount','₱'+fmtNum(s.unmatched_amount||0)]];
+  var cards=[['Total Orders',s.total_orders||0],['Payments','₱'+fmtNum(s.payments||0)],['Full Refunds',s.full_refunds||0],['Partial Refunds',s.partial_refunds||0],['Cancellations',s.cancellations||0],['Matched in GCash',s.matched_gcash||0],['Not in GCash',s.not_gcash||0],['Xendit Matched',s.xendit_matched||0],['No statement',s.no_statement||0],['Unmatched Amount','₱'+fmtNum(s.unmatched_amount||0)]];
   document.getElementById('olStats').innerHTML=cards.map(function(c){return '<div class="stat-card"><div class="value">'+c[1]+'</div><div class="label">'+c[0]+'</div></div>';}).join('');
 }
 function olBadge(v){
@@ -2041,7 +2058,33 @@ function renderOLTable(){
       if(OL_MONEY[k]) return '<td class="amount">'+(v===null?'—':'₱'+olFmt(v))+'</td>';
       return '<td>'+esc(v==null?'—':v)+'</td>';
     }).join('')+'</tr>';
-  }).join('') || '<tr><td colspan="26" class="empty">No paid orders in range.</td></tr>';
+  }).join('') || '<tr><td colspan="30" class="empty">No paid orders in range.</td></tr>';
+}
+function renderStmtBadge(st){
+  var parts=[];
+  ['gcash','xendit'].forEach(function(p){
+    var s=st[p];
+    parts.push((p==='gcash'?'GCash':'Xendit')+': '+(s?(s.uploaded_at+' · '+Number(s.row_count).toLocaleString()+' rows'):'not loaded'));
+  });
+  document.getElementById('olStmtBadge').textContent='Statement snapshot — '+parts.join('   |   ');
+}
+function uploadStatement(provider,file){
+  if(!file) return;
+  var r=new FileReader();
+  r.onload=function(ev){
+    var lines=String(ev.target.result||'').replace(/\r/g,'').split('\n').filter(function(l){return l.trim()!=='';});
+    if(lines.length<2){alert('CSV has no data rows');return;}
+    var hi=0;
+    for(var i=0;i<Math.min(5,lines.length);i++){if(parseCSVLine(lines[i]).length>=2){hi=i;break;}}
+    var headers=parseCSVLine(lines[hi]);
+    var rows=[];
+    for(var j=hi+1;j<lines.length;j++){var c=parseCSVLine(lines[j]);if(c.length)rows.push(c);}
+    fetch('/recon/order/api/order-level/statement',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider,headers:headers,rows:rows,uploaded_by:'recon'})})
+      .then(function(r){return r.json();})
+      .then(function(d){ if(d.error){alert('Upload failed: '+d.error);return;} alert('Uploaded '+d.row_count+' rows · '+d.uploaded_at); loadOrderLevel(1); })
+      .catch(function(e){alert('Upload failed: '+e.message);});
+  };
+  r.readAsText(file);
 }
 function exportOrderLevelCSV(){
   var p=olParams(1); p.delete('page'); p.delete('page_size'); p.set('export','csv');
@@ -2102,6 +2145,7 @@ WITH paid AS (
            BOOL_OR(status = 'REFUND_SUCCESS') AS rev_ok,
            BOOL_OR(status = 'REFUND_FAILED') AS rev_failed,
            BOOL_OR(succeeded_at IS NOT NULL) AS exec_paid,
+           BOOL_OR(status IN ('MANUAL_REQUIRED','REFUND_FAILED') OR permanently_failed_at IS NOT NULL) AS rev_failed_hard,
            MAX(succeeded_at) AS succeeded_at,
            STRING_AGG(DISTINCT COALESCE(status,''), ',') AS rev_statuses
     FROM refund_payment_status WHERE deleted_at IS NULL GROUP BY 1
@@ -2143,7 +2187,7 @@ SELECT o.id AS order_id, o.display_id,
          WHEN i.provider='Xendit' AND i.xendit_ref IS NOT NULL THEN 'Matched'
          ELSE 'Unmatched'
        END AS overall_status,
-       r.rev_statuses
+       r.rev_statuses, r.rev_failed_hard
 FROM paid p
 JOIN public.order o ON o.id = p.order_id AND o.deleted_at IS NULL
 LEFT JOIN order_extension oe ON oe.order_id = o.id
@@ -2168,30 +2212,210 @@ _ORDER_LEVEL_HEADERS = [
 ]
 
 
+STATEMENT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recon_statements")
+
+_STMT_CANDIDATES = {
+    "gcash": {"ref": ["transactionid", "transid", "referenceno", "reference", "gcashid", "checkoutid", "transactionref"],
+              "type": ["transactiontype", "type"],
+              "amount": ["amount", "paidamount", "credit", "transactionamount", "transamount", "netamount", "netsettlementamountactual"],
+              "refund": ["refundamount", "refund", "debitamount", "debit"],
+              "date": ["transdate", "transactiondate", "date", "datetime", "posteddate"]},
+    "xendit": {"ref": ["reference", "transactionid", "paymentreference", "id", "checkoutid", "externalid"],
+               "type": ["type", "status", "transactionstatus"],
+               "amount": ["amount", "paidamount", "transactionamount", "totalamount"],
+               "refund": ["refundamount", "refund", "amountrefunded"],
+               "date": ["date", "transactiondate", "createdat", "created", "datetime"]},
+}
+
+
+def _norm_header(h):
+    return re.sub(r"[^a-z0-9]", "", str(h or "").lower())
+
+
+def _parse_amount(v):
+    t = re.sub(r"[^0-9.\-]", "", str(v or ""))
+    try:
+        return float(t)
+    except Exception:
+        return None
+
+
+def _map_statement(provider, headers, rows):
+    provider = str(provider or "").lower()
+    if provider not in _STMT_CANDIDATES:
+        return None, "provider must be gcash or xendit"
+    if not isinstance(headers, list) or not isinstance(rows, list) or not headers:
+        return None, "headers and rows are required"
+    nh = [_norm_header(h) for h in headers]
+    cand = _STMT_CANDIDATES[provider]
+
+    def idx(key):
+        for i, h in enumerate(nh):
+            if h in cand[key]:
+                return i
+        return None
+
+    ri, ai = idx("ref"), idx("amount")
+    if ri is None or ai is None:
+        return None, "missing required headers: reference and amount (got: %s)" % ", ".join(str(h) for h in headers)
+    ti, fi, di = idx("type"), idx("refund"), idx("date")
+    lines = []
+    for row in rows:
+        if not isinstance(row, list) or ri >= len(row):
+            continue
+        ref = str(row[ri] or "").strip()
+        if not ref:
+            continue
+        typ = str(row[ti] or "").strip().lower() if ti is not None and ti < len(row) else ""
+        amt = _parse_amount(row[ai]) if ai < len(row) else None
+        refnd = _parse_amount(row[fi]) if fi is not None and fi < len(row) else None
+        if refnd is None and ("refund" in typ or "cancel" in typ):
+            refnd = amt
+        lines.append({"ref": ref, "type": typ, "amount": amt or 0.0,
+                      "refund": refnd or 0.0,
+                      "date": str(row[di] or "") if di is not None and di < len(row) else ""})
+    if not lines:
+        return None, "no usable statement rows"
+    return lines, None
+
+
+def _statement_path(provider):
+    return os.path.join(STATEMENT_DIR, provider + ".json")
+
+
+def _write_statement(provider, snap):
+    os.makedirs(STATEMENT_DIR, exist_ok=True)
+    path = _statement_path(provider)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(snap, f)
+    os.replace(tmp, path)
+
+
+def _load_statements():
+    out = {}
+    for p in ("gcash", "xendit"):
+        path = _statement_path(p)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                snap = json.load(f)
+            by_ref = {}
+            for ln in snap.get("lines") or []:
+                by_ref.setdefault(str(ln.get("ref")), []).append(ln)
+            snap["by_ref"] = by_ref
+            out[p] = snap
+        except Exception:
+            pass
+    return out
+
+
+def handle_order_level_statement_upload(body_json):
+    try:
+        provider = str(body_json.get("provider") or "").lower()
+        lines, err = _map_statement(provider, body_json.get("headers") or [], body_json.get("rows") or [])
+        if err:
+            return 400, "application/json", json.dumps({"error": err}).encode(), True
+        now = datetime.now().astimezone()
+        snap = {"provider": provider, "uploaded_at": now.isoformat(timespec="minutes"),
+                "uploaded_by": body_json.get("uploaded_by") or "recon",
+                "row_count": len(lines), "headers": body_json.get("headers"), "lines": lines}
+        _write_statement(provider, snap)
+        return 200, "application/json", json.dumps({"ok": True, "provider": provider,
+                                                     "row_count": len(lines),
+                                                     "uploaded_at": snap["uploaded_at"]}).encode(), True
+    except Exception as e:
+        return 500, "application/json", json.dumps({"error": str(e)}).encode(), True
+
+
+def _full_partial(amount, paid):
+    if amount is None or amount <= 0:
+        return None
+    return "Full Refund" if amount >= (paid or 0) - 0.005 else "Partial Refund"
+
+
+def _annotate_order_level(rows, statements):
+    groups = {}
+    for r in rows:
+        prov = (r.get("provider") or "").lower()
+        ref = r.get("provider_ref") if prov == "gcash" else r.get("xendit_ref") if prov == "xendit" else None
+        if prov in ("gcash", "xendit") and ref:
+            groups.setdefault((prov, str(ref)), []).append(r)
+    for r in rows:
+        prov = (r.get("provider") or "").lower()
+        snap = statements.get(prov)
+        r["stmt_status"] = None
+        r["stmt_as_of"] = snap.get("uploaded_at") if snap else None
+        r["stmt_amount"] = None
+        r["stmt_variance"] = None
+        if not snap:
+            continue
+        ref = r.get("provider_ref") if prov == "gcash" else r.get("xendit_ref")
+        lines = snap["by_ref"].get(str(ref)) if ref else None
+        if not lines:
+            r["stmt_status"] = "Unmatched (no statement)"
+            continue
+        paid = float(r.get("paid_amount") or 0)
+        grp = groups.get((prov, str(ref)), [r])
+        grp_paid = sum(float(x.get("paid_amount") or 0) for x in grp) or 1.0
+        pay_lines = [l for l in lines if "refund" not in (l.get("type") or "")
+                     and "cancel" not in (l.get("type") or "")]
+        sum_paid = sum(float(l.get("amount") or 0) for l in pay_lines)
+        sum_ref = sum(float(l.get("refund") or 0) for l in lines)
+        if sum_paid:
+            alloc = sum_paid * paid / grp_paid
+            r["stmt_amount"] = round(alloc, 2)
+            r["stmt_variance"] = round(alloc - paid, 2)
+        has_cancel = any("cancel" in (l.get("type") or "") for l in lines)
+        has_refund = any("refund" in (l.get("type") or "") or float(l.get("refund") or 0) > 0 for l in lines)
+        dbref = float(r.get("refund_amount") or 0)
+        ref_alloc = sum_ref * paid / grp_paid if sum_ref else 0
+        if r.get("rev_failed_hard"):
+            st = "Reversal Failed"
+        elif prov == "gcash":
+            if has_cancel and (sum_ref > 0 or ref_alloc > 0):
+                st = "Cancelled (Reversed)"
+            elif has_refund:
+                st = _full_partial(ref_alloc or sum_ref, paid) or "Partial Refund"
+            elif dbref > 0 or (r.get("rev_statuses") or "").strip():
+                if (r.get("be_status") or "") == "canceled":
+                    st = "Cancelled (No Reversal)"
+                else:
+                    st = (_full_partial(dbref, paid) or "Partial Refund") + " (Pending Reversal)"
+            else:
+                st = "Matched"
+        else:  # xendit
+            amt = ref_alloc or sum_ref or dbref
+            st = _full_partial(amt, paid) if amt > 0 else "Matched"
+        r["stmt_status"] = st
+    return rows
+
+
 def handle_order_level_api(query_params):
-    """Order-level reconciliation: one row per paid order. Returns (status, ct, body, cors)."""
+    """Order-level reconciliation: one row per paid order; statement-backed when snapshots exist."""
     try:
         date_from = query_params.get("date_from", [""])[0]
         date_to = query_params.get("date_to", [""])[0]
         status = query_params.get("status", [""])[0]
+        stmt_status = query_params.get("stmt_status", [""])[0]
         provider = query_params.get("provider", [""])[0]
         search = query_params.get("search", [""])[0].strip()
         page = max(1, int(query_params.get("page", ["1"])[0]))
         page_size = min(500, max(10, int(query_params.get("page_size", ["50"])[0])))
         export_csv = query_params.get("export", [""])[0] == "csv"
 
+        statements = _load_statements()
         where = ["1=1"]
         params = []
         if date_from:
             where.append("order_date >= %s"); params.append(date_from)
         if date_to:
             where.append("order_date <= %s"); params.append(date_to)
-        if status:
-            where.append("overall_status = %s"); params.append(status)
         if provider:
             where.append("provider = %s"); params.append(provider)
         if search:
-            where.append("(order_id ILIKE %s OR display_id ILIKE %s)")
+            where.append("(order_id ILIKE %s OR display_id::text ILIKE %s)")
             params.extend([f"%{search}%", f"%{search}%"])
         where_sql = " AND ".join(where)
         base = f"SELECT * FROM ({_ORDER_LEVEL_BASE}) q WHERE {where_sql}"
@@ -2199,41 +2423,58 @@ def handle_order_level_api(query_params):
         conn = get_db()
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                if export_csv:
-                    cur.execute(base + " ORDER BY order_date DESC, order_id", params)
-                    rows = _serialize(cur.fetchall())
-                    output = io.StringIO()
-                    writer = csv.writer(output)
-                    writer.writerow([label for _, label in _ORDER_LEVEL_HEADERS])
-                    for r in rows:
-                        writer.writerow(["" if r.get(k) is None else r.get(k) for k, _ in _ORDER_LEVEL_HEADERS])
-                    return 200, "text/csv", output.getvalue().encode(), True
-
-                cur.execute(f"SELECT COUNT(*) AS total FROM ({base}) c", params)
-                total = cur.fetchone()["total"]
-
-                cur.execute(base + " ORDER BY order_date DESC, order_id LIMIT %s OFFSET %s",
-                            params + [page_size, (page - 1) * page_size])
+                cur.execute(base + " ORDER BY order_date DESC, order_id", params)
                 rows = _serialize(cur.fetchall())
-
-                cur.execute(f"""
-                    SELECT COUNT(*) AS total_orders,
-                           COALESCE(SUM(paid_amount),0) AS payments,
-                           COUNT(*) FILTER (WHERE overall_status LIKE 'Full Refund%%') AS full_refunds,
-                           COUNT(*) FILTER (WHERE overall_status LIKE 'Partial Refund%%') AS partial_refunds,
-                           COUNT(*) FILTER (WHERE overall_status LIKE 'Cancelled%%') AS cancellations,
-                           COUNT(*) FILTER (WHERE gcash_match = 'Matched') AS matched_gcash,
-                           COUNT(*) FILTER (WHERE provider = 'GCash' AND COALESCE(gcash_match,'') <> 'Matched') AS not_gcash,
-                           COUNT(*) FILTER (WHERE xendit_match = 'Matched') AS xendit_matched,
-                           COALESCE(SUM(paid_amount) FILTER (WHERE overall_status = 'Unmatched'),0) AS unmatched_amount
-                    FROM ({base}) s
-                """, params)
-                stats = _serialize([cur.fetchone()])[0]
         finally:
             conn.close()
 
-        body = json.dumps({"rows": rows, "total": total, "page": page,
-                           "page_size": page_size, "stats": stats})
+        rows = _annotate_order_level(rows, statements)
+        if status:
+            rows = [r for r in rows if (r.get("overall_status") or "") == status]
+        if stmt_status:
+            rows = [r for r in rows if (r.get("stmt_status") or "No statement") == stmt_status]
+
+        def bucket(r):
+            return r.get("stmt_status") or r.get("overall_status")
+
+        total = len(rows)
+        stats = {
+            "total_orders": total,
+            "payments": round(sum(float(r.get("paid_amount") or 0) for r in rows), 2),
+            "full_refunds": sum(1 for r in rows if (bucket(r) or "").startswith("Full Refund")),
+            "partial_refunds": sum(1 for r in rows if (bucket(r) or "").startswith("Partial Refund")),
+            "cancellations": sum(1 for r in rows if (bucket(r) or "").startswith("Cancelled")),
+            "matched_gcash": sum(1 for r in rows if (r.get("provider") or "") == "GCash" and bucket(r) == "Matched"),
+            "not_gcash": sum(1 for r in rows if (r.get("provider") or "") == "GCash" and bucket(r) != "Matched"),
+            "xendit_matched": sum(1 for r in rows if (r.get("provider") or "") == "Xendit" and bucket(r) == "Matched"),
+            "no_statement": sum(1 for r in rows if bucket(r) == "Unmatched (no statement)"),
+            "unmatched_amount": round(sum(float(r.get("paid_amount") or 0) for r in rows
+                                          if bucket(r) in ("Unmatched", "Unmatched (no statement)")), 2),
+        }
+
+        headers = _ORDER_LEVEL_HEADERS + [("stmt_status", "Statement Status"),
+                                          ("db_status", "DB Status"),
+                                          ("stmt_amount", "Statement Allocated"),
+                                          ("stmt_variance", "Statement Variance"),
+                                          ("stmt_as_of", "Statement As Of")]
+        for r in rows:
+            r["db_status"] = r.get("overall_status")
+
+        if export_csv:
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow([label for _, label in headers])
+            for r in rows:
+                writer.writerow(["" if r.get(k) is None else r.get(k) for k, _ in headers])
+            return 200, "text/csv", output.getvalue().encode(), True
+
+        start = (page - 1) * page_size
+        page_rows = rows[start:start + page_size]
+        body = json.dumps({"rows": page_rows, "total": total, "page": page,
+                           "page_size": page_size, "stats": stats,
+                           "statements": {p: {"uploaded_at": s.get("uploaded_at"),
+                                              "row_count": s.get("row_count")}
+                                          for p, s in statements.items()}})
         return 200, "application/json", body.encode(), True
     except Exception as e:
         return 500, "application/json", json.dumps({"error": str(e)}).encode(), True
