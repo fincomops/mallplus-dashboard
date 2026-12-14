@@ -2200,7 +2200,7 @@ def handle_order_level_api(query_params):
         try:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 if export_csv:
-                    cur.execute(base + " ORDER BY order_date DESC, order_id")
+                    cur.execute(base + " ORDER BY order_date DESC, order_id", params)
                     rows = _serialize(cur.fetchall())
                     output = io.StringIO()
                     writer = csv.writer(output)
