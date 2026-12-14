@@ -1364,6 +1364,7 @@ _RECON_HTML = r"""<!DOCTYPE html>
     <button class="tab-btn active" onclick="switchTab('download')" id="tab-download">📋 Download Board</button>
     <button class="tab-btn" onclick="switchTab('reconcile')" id="tab-reconcile">🔄 Reconcile</button>
     <button class="tab-btn" onclick="switchTab('gateway')" id="tab-gateway">⚙️ Gateway MDR</button>
+    <button class="tab-btn" onclick="switchTab('orderlevel')" id="tab-orderlevel">📦 Order Level</button>
   </div>
   <div class="tab-content active" id="download-tab">
   <div class="filters">
@@ -1500,6 +1501,36 @@ _RECON_HTML = r"""<!DOCTYPE html>
     </div>
   </div><!-- /reconcile-tab -->
 
+  <div class="tab-content" id="orderlevel-tab">
+    <div class="filters">
+      <div class="filter-group"><label>Date From</label><input type="date" id="olDateFrom"></div>
+      <div class="filter-group"><label>Date To</label><input type="date" id="olDateTo"></div>
+      <div class="filter-group"><label>Overall Status</label><select id="olStatus">
+        <option value="">All</option><option>Matched</option><option>Cancelled (Reversed)</option>
+        <option>Cancelled (No Reversal)</option><option>Full Refund</option>
+        <option>Full Refund (Pending Reversal)</option><option>Partial Refund</option>
+        <option>Partial Refund (Pending Reversal)</option><option>Reversal Failed</option><option>Unmatched</option>
+      </select></div>
+      <div class="filter-group"><label>Provider</label><select id="olProvider"><option value="">All</option><option>GCash</option><option>Xendit</option><option>Stripe</option></select></div>
+      <div class="filter-group"><label>Search</label><input type="text" id="olSearch" placeholder="Order ID / display id" onkeydown="if(event.key==='Enter')loadOrderLevel(1)"></div>
+      <button class="btn btn-primary" onclick="loadOrderLevel(1)">Load</button>
+      <button class="btn btn-secondary" onclick="exportOrderLevelCSV()">📥 Export CSV</button>
+    </div>
+    <div class="stats" id="olStats"></div>
+    <div class="table-wrap" style="max-height:66vh">
+      <table><thead id="olHead"></thead>
+        <tbody id="olBody"><tr><td class="loading" colspan="26">Open the tab to load paid orders.</td></tr></tbody>
+      </table>
+    </div>
+    <div class="pagination">
+      <div class="info" id="olInfo"></div>
+      <div class="btns">
+        <button class="btn btn-secondary btn-sm" id="olPrev" onclick="loadOrderLevel(olPage-1)">← Prev</button>
+        <button class="btn btn-secondary btn-sm" id="olNext" onclick="loadOrderLevel(olPage+1)">Next →</button>
+      </div>
+    </div>
+    <p style="color:var(--dim);font-size:11px;margin-top:8px">Paid orders only (captured payment). Match status is derived from the payment provider reference in the portal — load settlement statements on the Reconcile tab for statement-level matching.</p>
+  </div>
   <div class="tab-content" id="gateway-tab">
     <p style="color:var(--dim);font-size:13px;margin:0 0 10px">Gateway MDR — platform-cost gateway fees (Xendit / GCash) charged to Fincom, separate from seller fees. Edit any cell below, then click <b>Save changes</b>. Feeds the <b>Gateway MDR</b> column in the Download Board.</p>
     <iframe id="gatewayFrame" title="Gateway MDR Config" loading="lazy" style="width:100%;border:1px solid var(--border);border-radius:12px;background:#0f1115;min-height:680px;height:80vh;display:block"></iframe>
@@ -1553,6 +1584,7 @@ function switchTab(tab){
     var f=document.getElementById('gatewayFrame');
     if(f && !f.getAttribute('src')) f.setAttribute('src',gatewayUrl());
   }
+  if(tab==='orderlevel' && !olLoaded){ loadOrderLevel(1); }
 }
 
 // ─── Reconcile ────────────────────────────────────────────
@@ -1948,6 +1980,73 @@ function exportReconcileCSV(){
   var a=document.createElement('a');a.href=url;a.download='recon_order_'+new Date().toISOString().slice(0,10)+'.csv';
   a.click();URL.revokeObjectURL(url);
 }
+
+var olRows=[], olPage=1, olPageSize=50, olTotal=0, olLoaded=false;
+var OL_COLS=[
+ ['display_id','Order ID'],['order_date','Order Date'],['paid_date','Paid Date'],
+ ['be_status','BE Status'],['fe_status','FE Status'],
+ ['paid_amount','Master Paid'],['refund_amount','Refund/Cancel'],['net_expected','Net Expected'],
+ ['cancel_timing','Cancel Timing'],['refund_type','Refund Type'],['reason','Reason'],
+ ['gcash_match','GCash Match'],['provider_ref','GCash Ref'],['gcash_paid','GCash Paid'],
+ ['gcash_refund','GCash Refund'],['gcash_net','GCash Net'],['gcash_variance','GCash Var'],
+ ['provider','Provider'],['xendit_ref','Xendit Ref'],['xendit_match','Xendit Match'],
+ ['xendit_paid','Xendit Paid'],['xendit_refund','Xendit Refund'],['xendit_net','Xendit Net'],
+ ['xendit_variance','Xendit Var'],['overall_status','Overall Status'],['rev_statuses','Reversal Status']
+];
+var OL_MONEY={paid_amount:1,refund_amount:1,net_expected:1,gcash_paid:1,gcash_refund:1,gcash_net:1,gcash_variance:1,xendit_paid:1,xendit_refund:1,xendit_net:1,xendit_variance:1};
+function olFmt(v){ if(v===null||v===undefined||v==='') return '—'; return Number(v).toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2}); }
+function olParams(page){
+  var p=new URLSearchParams();
+  var df=document.getElementById('olDateFrom').value; if(df)p.set('date_from',df);
+  var dt=document.getElementById('olDateTo').value; if(dt)p.set('date_to',dt);
+  var st=document.getElementById('olStatus').value; if(st)p.set('status',st);
+  var pr=document.getElementById('olProvider').value; if(pr)p.set('provider',pr);
+  var se=document.getElementById('olSearch').value.trim(); if(se)p.set('search',se);
+  p.set('page',page||1); p.set('page_size',olPageSize); return p;
+}
+function loadOrderLevel(page){
+  page=Math.max(1,page||1);
+  fetch('/recon/order/api/order-level?'+olParams(page).toString())
+   .then(function(r){return r.json();})
+   .then(function(d){
+     if(d.error){document.getElementById('olBody').innerHTML='<tr><td colspan="26" class="error">'+esc(d.error)+'</td></tr>';return;}
+     olRows=d.rows||[]; olTotal=d.total||0; olPage=d.page||page; olLoaded=true;
+     renderOLStats(d.stats||{}); renderOLTable();
+     document.getElementById('olInfo').textContent='Showing '+((olPage-1)*olPageSize+1)+'–'+Math.min(olPage*olPageSize,olTotal)+' of '+olTotal;
+     document.getElementById('olPrev').disabled=olPage<=1;
+     document.getElementById('olNext').disabled=olPage*olPageSize>=olTotal;
+   })
+   .catch(function(e){document.getElementById('olBody').innerHTML='<tr><td colspan="26" class="error">'+esc(e.message)+'</td></tr>';});
+}
+function renderOLStats(s){
+  var cards=[['Total Orders',s.total_orders||0],['Payments','₱'+fmtNum(s.payments||0)],['Full Refunds',s.full_refunds||0],['Partial Refunds',s.partial_refunds||0],['Cancellations',s.cancellations||0],['Matched in GCash',s.matched_gcash||0],['Not in GCash',s.not_gcash||0],['Xendit Matched',s.xendit_matched||0],['Unmatched Amount','₱'+fmtNum(s.unmatched_amount||0)]];
+  document.getElementById('olStats').innerHTML=cards.map(function(c){return '<div class="stat-card"><div class="value">'+c[1]+'</div><div class="label">'+c[0]+'</div></div>';}).join('');
+}
+function olBadge(v){
+  var s=String(v||''); var cls='';
+  if(s==='Matched')cls='match-matched'; else if(s==='Unmatched')cls='match-not-found';
+  else if(s.indexOf('Cancelled')===0)cls='status-canceled';
+  else if(s.indexOf('Full Refund')===0)cls='status-refunded';
+  else if(s.indexOf('Partial Refund')===0)cls='match-mismatch';
+  else if(s==='Reversal Failed')cls='status-requires_action';
+  return cls?'<span class="match-badge '+cls+'">'+esc(s)+'</span>':esc(s||'—');
+}
+function renderOLTable(){
+  document.getElementById('olHead').innerHTML='<tr>'+OL_COLS.map(function(c){return '<th>'+c[1]+'</th>';}).join('')+'</tr>';
+  document.getElementById('olBody').innerHTML=olRows.map(function(r){
+    return '<tr>'+OL_COLS.map(function(c){
+      var k=c[0], v=r[k];
+      if(k==='overall_status'||k==='gcash_match'||k==='xendit_match') return '<td>'+olBadge(v)+'</td>';
+      if(k==='display_id') return '<td><code>'+esc(v||'')+'</code></td>';
+      if(OL_MONEY[k]) return '<td class="amount">'+(v===null?'—':'₱'+olFmt(v))+'</td>';
+      return '<td>'+esc(v==null?'—':v)+'</td>';
+    }).join('')+'</tr>';
+  }).join('') || '<tr><td colspan="26" class="empty">No paid orders in range.</td></tr>';
+}
+function exportOrderLevelCSV(){
+  var p=olParams(1); p.delete('page'); p.delete('page_size'); p.set('export','csv');
+  window.location='/recon/order/api/order-level?'+p.toString();
+}
 </script>
 </body>
 </html>"""
@@ -1967,3 +2066,174 @@ def _serialize(rows):
                 row[k] = v
         result.append(row)
     return result
+# ═══════════════════════════════════════════════════════════════════════════
+# Order Level Recon — one row per paid order (captured payment)
+# ═══════════════════════════════════════════════════════════════════════════
+_ORDER_LEVEL_BASE = """
+WITH paid AS (
+    SELECT opc.order_id,
+           SUM(pc.captured_amount) AS paid_amount,
+           MAX(pc.completed_at) AS paid_at
+    FROM order_payment_collection opc
+    JOIN payment_collection pc ON pc.id = opc.payment_collection_id AND pc.deleted_at IS NULL
+    WHERE opc.deleted_at IS NULL AND pc.captured_amount > 0
+    GROUP BY 1
+), pinfo AS (
+    SELECT opc.order_id,
+           MAX(CASE WHEN ps.provider_id IN ('pp_gcash_webpay','pp_gcashmp_glife') THEN 'GCash'
+                    WHEN ps.provider_id = 'pp_xendit' THEN 'Xendit'
+                    WHEN ps.provider_id = 'pp_card_stripe-connect' THEN 'Stripe'
+                    ELSE ps.provider_id END) AS provider,
+           MAX(pmt.data->>'payment_reference') AS xendit_ref,
+           MAX(pmt.data->>'referenceId') AS provider_ref,
+           MAX(pmt.data->>'method') AS method,
+           MAX(pmt.data->>'paymentId') AS gcash_payment_id,
+           MAX(gcl.data->'response'->>'transactionId') AS gcash_tx
+    FROM order_payment_collection opc
+    JOIN payment_collection pc ON pc.id = opc.payment_collection_id AND pc.deleted_at IS NULL
+    LEFT JOIN payment_session ps ON ps.payment_collection_id = pc.id AND ps.deleted_at IS NULL
+    LEFT JOIN payment pmt ON pmt.payment_collection_id = pc.id AND pmt.deleted_at IS NULL
+    LEFT JOIN payment_gcash_logs gcl ON gcl.payment_session_id = ps.id
+    WHERE opc.deleted_at IS NULL AND pc.captured_amount > 0
+    GROUP BY 1
+), rfs AS (
+    SELECT order_id,
+           SUM(refund_amount) AS refund_amount,
+           BOOL_OR(status = 'REFUND_SUCCESS') AS rev_ok,
+           BOOL_OR(status = 'REFUND_FAILED') AS rev_failed,
+           BOOL_OR(succeeded_at IS NOT NULL) AS exec_paid,
+           MAX(succeeded_at) AS succeeded_at,
+           STRING_AGG(DISTINCT COALESCE(status,''), ',') AS rev_statuses
+    FROM refund_payment_status WHERE deleted_at IS NULL GROUP BY 1
+)
+SELECT o.id AS order_id, o.display_id,
+       (o.created_at AT TIME ZONE 'Asia/Manila')::date AS order_date,
+       (p.paid_at AT TIME ZONE 'Asia/Manila')::date AS paid_date,
+       o.status AS be_status, COALESCE(oe.purchase_status,'—') AS fe_status,
+       p.paid_amount, COALESCE(r.refund_amount,0) AS refund_amount,
+       p.paid_amount - COALESCE(r.refund_amount,0) AS net_expected,
+       CASE WHEN o.canceled_at IS NULL THEN NULL
+            WHEN p.paid_at IS NULL OR o.canceled_at >= p.paid_at THEN 'After paid'
+            ELSE 'Before paid' END AS cancel_timing,
+       CASE WHEN o.status = 'canceled' THEN 'Cancellation'
+            WHEN COALESCE(r.refund_amount,0) >= p.paid_amount THEN 'Full refund'
+            WHEN COALESCE(r.refund_amount,0) > 0 THEN 'Partial refund'
+            ELSE NULL END AS refund_type,
+       COALESCE(o.metadata->>'cancellation_reason','') AS reason,
+       i.provider, i.xendit_ref, COALESCE(i.gcash_payment_id, i.provider_ref) AS provider_ref, i.gcash_payment_id, i.gcash_tx, i.method,
+       CASE WHEN i.provider='GCash' THEN CASE WHEN COALESCE(i.gcash_payment_id,i.provider_ref,i.gcash_tx) IS NOT NULL THEN 'Matched' ELSE 'Missing ref' END END AS gcash_match,
+       CASE WHEN i.provider='Xendit' THEN CASE WHEN i.xendit_ref IS NOT NULL THEN 'Matched' ELSE 'Missing ref' END END AS xendit_match,
+       CASE WHEN i.provider='GCash' THEN p.paid_amount END AS gcash_paid,
+       CASE WHEN i.provider='GCash' THEN COALESCE(r.refund_amount,0) END AS gcash_refund,
+       CASE WHEN i.provider='GCash' THEN p.paid_amount - COALESCE(r.refund_amount,0) END AS gcash_net,
+       CASE WHEN i.provider='GCash' THEN 0 END AS gcash_variance,
+       CASE WHEN i.provider='Xendit' THEN p.paid_amount END AS xendit_paid,
+       CASE WHEN i.provider='Xendit' THEN COALESCE(r.refund_amount,0) END AS xendit_refund,
+       CASE WHEN i.provider='Xendit' THEN p.paid_amount - COALESCE(r.refund_amount,0) END AS xendit_net,
+       CASE WHEN i.provider='Xendit' THEN 0 END AS xendit_variance,
+       CASE
+         WHEN o.status='canceled' AND COALESCE(r.rev_ok,r.exec_paid) THEN 'Cancelled (Reversed)'
+         WHEN o.status='canceled' THEN 'Cancelled (No Reversal)'
+         WHEN COALESCE(r.refund_amount,0) >= p.paid_amount AND COALESCE(r.rev_ok,r.exec_paid) THEN 'Full Refund'
+         WHEN COALESCE(r.refund_amount,0) >= p.paid_amount THEN 'Full Refund (Pending Reversal)'
+         WHEN COALESCE(r.refund_amount,0) > 0 AND COALESCE(r.rev_failed) THEN 'Reversal Failed'
+         WHEN COALESCE(r.refund_amount,0) > 0 AND COALESCE(r.rev_ok,r.exec_paid) THEN 'Partial Refund'
+         WHEN COALESCE(r.refund_amount,0) > 0 THEN 'Partial Refund (Pending Reversal)'
+         WHEN i.provider='GCash' AND COALESCE(i.gcash_payment_id,i.provider_ref,i.gcash_tx) IS NOT NULL THEN 'Matched'
+         WHEN i.provider='Xendit' AND i.xendit_ref IS NOT NULL THEN 'Matched'
+         ELSE 'Unmatched'
+       END AS overall_status,
+       r.rev_statuses
+FROM paid p
+JOIN public.order o ON o.id = p.order_id AND o.deleted_at IS NULL
+LEFT JOIN order_extension oe ON oe.order_id = o.id
+LEFT JOIN rfs r ON r.order_id = o.id
+LEFT JOIN pinfo i ON i.order_id = o.id
+"""
+
+_ORDER_LEVEL_HEADERS = [
+    ("order_id", "Order ID"), ("order_date", "Order Date"), ("paid_date", "Paid Date"),
+    ("be_status", "BE Status"), ("fe_status", "FE Status"),
+    ("paid_amount", "Master Gross Paid"), ("refund_amount", "Master Refund/Cancel"),
+    ("net_expected", "Master Net Expected"), ("cancel_timing", "Cancellation Timing"),
+    ("refund_type", "Refund/Cancel Type"), ("reason", "Refund/Cancel Reason"),
+    ("gcash_match", "GCash Match Status"), ("provider_ref", "GCash Reference"),
+    ("gcash_paid", "GCash Paid Amount"), ("gcash_refund", "GCash Refund/Cancel"),
+    ("gcash_net", "GCash Net Amount"), ("gcash_variance", "GCash Variance"),
+    ("provider", "Payment Provider"), ("xendit_ref", "Xendit Reference"),
+    ("xendit_match", "Xendit Match Status"), ("xendit_paid", "Xendit Paid Amount"),
+    ("xendit_refund", "Xendit Refund Amount"), ("xendit_net", "Xendit Balance Net"),
+    ("xendit_variance", "Xendit Variance"), ("overall_status", "Overall Recon Status"),
+    ("rev_statuses", "Reversal Status"),
+]
+
+
+def handle_order_level_api(query_params):
+    """Order-level reconciliation: one row per paid order. Returns (status, ct, body, cors)."""
+    try:
+        date_from = query_params.get("date_from", [""])[0]
+        date_to = query_params.get("date_to", [""])[0]
+        status = query_params.get("status", [""])[0]
+        provider = query_params.get("provider", [""])[0]
+        search = query_params.get("search", [""])[0].strip()
+        page = max(1, int(query_params.get("page", ["1"])[0]))
+        page_size = min(500, max(10, int(query_params.get("page_size", ["50"])[0])))
+        export_csv = query_params.get("export", [""])[0] == "csv"
+
+        where = ["1=1"]
+        params = []
+        if date_from:
+            where.append("order_date >= %s"); params.append(date_from)
+        if date_to:
+            where.append("order_date <= %s"); params.append(date_to)
+        if status:
+            where.append("overall_status = %s"); params.append(status)
+        if provider:
+            where.append("provider = %s"); params.append(provider)
+        if search:
+            where.append("(order_id ILIKE %s OR display_id ILIKE %s)")
+            params.extend([f"%{search}%", f"%{search}%"])
+        where_sql = " AND ".join(where)
+        base = f"SELECT * FROM ({_ORDER_LEVEL_BASE}) q WHERE {where_sql}"
+
+        conn = get_db()
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                if export_csv:
+                    cur.execute(base + " ORDER BY order_date DESC, order_id")
+                    rows = _serialize(cur.fetchall())
+                    output = io.StringIO()
+                    writer = csv.writer(output)
+                    writer.writerow([label for _, label in _ORDER_LEVEL_HEADERS])
+                    for r in rows:
+                        writer.writerow(["" if r.get(k) is None else r.get(k) for k, _ in _ORDER_LEVEL_HEADERS])
+                    return 200, "text/csv", output.getvalue().encode(), True
+
+                cur.execute(f"SELECT COUNT(*) AS total FROM ({base}) c", params)
+                total = cur.fetchone()["total"]
+
+                cur.execute(base + " ORDER BY order_date DESC, order_id LIMIT %s OFFSET %s",
+                            params + [page_size, (page - 1) * page_size])
+                rows = _serialize(cur.fetchall())
+
+                cur.execute(f"""
+                    SELECT COUNT(*) AS total_orders,
+                           COALESCE(SUM(paid_amount),0) AS payments,
+                           COUNT(*) FILTER (WHERE overall_status LIKE 'Full Refund%%') AS full_refunds,
+                           COUNT(*) FILTER (WHERE overall_status LIKE 'Partial Refund%%') AS partial_refunds,
+                           COUNT(*) FILTER (WHERE overall_status LIKE 'Cancelled%%') AS cancellations,
+                           COUNT(*) FILTER (WHERE gcash_match = 'Matched') AS matched_gcash,
+                           COUNT(*) FILTER (WHERE provider = 'GCash' AND COALESCE(gcash_match,'') <> 'Matched') AS not_gcash,
+                           COUNT(*) FILTER (WHERE xendit_match = 'Matched') AS xendit_matched,
+                           COALESCE(SUM(paid_amount) FILTER (WHERE overall_status = 'Unmatched'),0) AS unmatched_amount
+                    FROM ({base}) s
+                """, params)
+                stats = _serialize([cur.fetchone()])[0]
+        finally:
+            conn.close()
+
+        body = json.dumps({"rows": rows, "total": total, "page": page,
+                           "page_size": page_size, "stats": stats})
+        return 200, "application/json", body.encode(), True
+    except Exception as e:
+        return 500, "application/json", json.dumps({"error": str(e)}).encode(), True
