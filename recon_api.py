@@ -695,6 +695,11 @@ def handle_recon_api(path, query_params):
             if "buyer_name" in headers and "buyer_username" in headers:
                 headers.remove("buyer_username")
                 headers.insert(headers.index("buyer_name") + 1, "buyer_username")
+            # CSV cleanup (Shaun approved 2026-12-17, requested by Mary Rose):
+            # drop the overstating "Refund Amount" column; keep payment_collection
+            # refunded_amount as "Refunded Amount".
+            if "refund_amount" in headers:
+                headers.remove("refund_amount")
             header_map = {
                 "order_id": "Order #",
                 "buyer_name": "Buyer",
@@ -708,7 +713,7 @@ def handle_recon_api(path, query_params):
                 "escrow_released_at": "Escrow Released",
                 "gcash_reference": "GCash Reference No.",
                 "refund_id": "Refund ID",
-                "refund_amount": "Refund Amount",
+                "refunded_amount": "Refunded Amount",
                 "refund_date": "Refund Date",
                 "refund_count": "Refund Count",
                 "cancellation_timing": "Cancellation Timing",
