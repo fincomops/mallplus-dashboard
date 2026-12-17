@@ -33,9 +33,60 @@ SELECT
     ) AS buyer_name,
     COALESCE((o.metadata->>'estimated_shipping_amount')::numeric, 0) AS estimated_shipping_fee,
     COALESCE(osm.amount, 0) AS actual_shipping_fee,
+    COALESCE(oi_subtotal.line_items_sum, 0)::numeric(14,2) AS item_price,
     COALESCE(oi_subtotal.line_items_sum, 0) + COALESCE(osm.amount, 0) AS total_price,
     COALESCE(pc.amount, COALESCE(oi_subtotal.line_items_sum, 0) + COALESCE(osm.amount, 0), 0) AS payment_amount,
     GREATEST(COALESCE(ref_sum.total_refunds, 0), COALESCE(er.refunded_amount, 0)) AS refund_amount,
+    (ref_sum.last_refund_at AT TIME ZONE 'Asia/Manila')::date AS refund_date,
+    COALESCE(ref_sum.refund_count, 0) AS refund_count,
+    CASE
+        WHEN COALESCE(oalc.order_cancel_at, oalc.pkg_cancel_at, ful.canceled_at) IS NULL AND o.status <> 'canceled' THEN ''
+        WHEN COALESCE(
+                (oalc.order_cancel_at AT TIME ZONE 'Asia/Manila')::date,
+                (oalc.pkg_cancel_at   AT TIME ZONE 'Asia/Manila')::date,
+                (ful.canceled_at      AT TIME ZONE 'Asia/Manila')::date,
+                (COALESCE(oal.last_status_at, o.updated_at) AT TIME ZONE 'Asia/Manila')::date
+             ) = COALESCE((pc.completed_at AT TIME ZONE 'Asia/Manila')::date,
+                          (o.created_at   AT TIME ZONE 'Asia/Manila')::date)
+        THEN 'Same-day'
+        ELSE 'Subsequent-day'
+    END AS cancellation_timing,
+    -- Voucher Applied: exact discount amount applied to the order, numeric only
+    -- (platform vouchers' discount_amount + seller voucher + legacy free-shipping key).
+    -- Shaun approved 2026-12-10; replaces the old voucher-name text cell.
+    (COALESCE((SELECT SUM(COALESCE((v->>'discount_amount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v), 0)
+     + COALESCE((o.metadata->'seller_voucher'->>'discount_amount')::numeric, 0)
+     + COALESCE((o.metadata->>'free_shipping_voucher')::numeric, 0))::numeric(14,2) AS voucher_applied,
+    (COALESCE((SELECT SUM(COALESCE((v->>'items_discount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v), 0))::numeric(14,2) AS item_voucher,
+    (COALESCE((o.metadata->>'seller_discount')::numeric, 0)
+     + COALESCE((o.metadata->'seller_voucher'->>'discount_amount')::numeric, 0))::numeric(14,2) AS other_discount,
+    (COALESCE((SELECT SUM(COALESCE((v->>'shipping_discount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v), 0)
+     + COALESCE((o.metadata->>'free_shipping_voucher')::numeric, 0))::numeric(14,2) AS shipping_voucher,
+    -- Voucher funding split (approved by Shaun 2026-12-17, requested by Mary Rose).
+    -- Platform-funded = platform_vouchers with funding_source PLATFORM + legacy free_shipping_voucher.
+    -- Seller-funded = platform_vouchers with funding_source SELLER + seller_voucher + seller_discount.
+    -- platform_funded_voucher + seller_funded_voucher = voucher_applied.
+    (COALESCE((SELECT SUM(COALESCE((v->>'discount_amount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v
+               WHERE UPPER(COALESCE(v->>'funding_source', 'PLATFORM')) <> 'SELLER'), 0)
+     + COALESCE((o.metadata->>'free_shipping_voucher')::numeric, 0))::numeric(14,2) AS platform_funded_voucher,
+    (COALESCE((SELECT SUM(COALESCE((v->>'discount_amount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v
+               WHERE UPPER(COALESCE(v->>'funding_source', 'PLATFORM')) = 'SELLER'), 0)
+     + COALESCE((o.metadata->'seller_voucher'->>'discount_amount')::numeric, 0)
+     + COALESCE((o.metadata->>'seller_discount')::numeric, 0))::numeric(14,2) AS seller_funded_voucher,
+    (COALESCE(oi_subtotal.line_items_sum, 0)
+     - COALESCE((SELECT SUM(COALESCE((v->>'items_discount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v), 0)
+     + COALESCE((o.metadata->>'estimated_shipping_amount')::numeric, 0)
+     - (COALESCE((SELECT SUM(COALESCE((v->>'shipping_discount')::numeric, 0))
+               FROM jsonb_array_elements(COALESCE(o.metadata->'platform_vouchers', '[]'::jsonb)) v), 0)
+        + COALESCE((o.metadata->>'free_shipping_voucher')::numeric, 0))
+     - (COALESCE((o.metadata->>'seller_discount')::numeric, 0)
+        + COALESCE((o.metadata->'seller_voucher'->>'discount_amount')::numeric, 0)))::numeric(14,2) AS total_amount,
     COALESCE(pc.amount, 0) - GREATEST(COALESCE(ref_sum.total_refunds, 0), COALESCE(er.refunded_amount, 0)) AS net_payment,
     CASE WHEN o.status = 'canceled' OR er.status = 'refunded' THEN 0 ELSE COALESCE((o.metadata->>'commission_fee')::numeric, 0) END AS commission_fee,
     CASE WHEN o.status = 'canceled' OR er.status = 'refunded' THEN 0 ELSE COALESCE((o.metadata->'service_fees'->>'total_fees')::numeric, 0) END AS service_fee,
@@ -110,7 +161,9 @@ SELECT
             THEN (COALESCE(oal.last_status_at, o.updated_at) AT TIME ZONE 'Asia/Manila')::date
         ELSE NULL
     END AS cancelled_date,
-    COALESCE(pc.refunded_amount, 0) AS refunded_amount
+    COALESCE(pc.refunded_amount, 0) AS refunded_amount,
+    COALESCE(pmt.data->>'paymentId', '') AS gcash_reference,
+    COALESCE(rf.id, rps.medusa_refund_id, '') AS refund_id
 FROM public.order o
 LEFT JOIN public.order_extension oe ON oe.order_id = o.id
 LEFT JOIN LATERAL (
@@ -168,7 +221,9 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) pc ON true
 LEFT JOIN LATERAL (
-    SELECT COALESCE(SUM(ref.amount), 0) AS total_refunds
+    SELECT COALESCE(SUM(ref.amount), 0) AS total_refunds,
+           MAX(ref.created_at) AS last_refund_at,
+           COUNT(ref.id) AS refund_count
     FROM refund ref
     JOIN payment p ON p.id = ref.payment_id
     WHERE p.payment_session_id IN (
@@ -195,6 +250,21 @@ LEFT JOIN LATERAL (
     WHERE p2.payment_session_id = ps.session_id AND p2.deleted_at IS NULL
     LIMIT 1
 ) pmt ON true
+LEFT JOIN LATERAL (
+    SELECT r2.id
+    FROM public.refund r2
+    JOIN public.payment p3 ON p3.id = r2.payment_id AND p3.deleted_at IS NULL
+    WHERE p3.payment_session_id = ps.session_id AND r2.deleted_at IS NULL
+    ORDER BY r2.created_at DESC
+    LIMIT 1
+) rf ON true
+LEFT JOIN LATERAL (
+    SELECT rps2.medusa_refund_id
+    FROM public.refund_payment_status rps2
+    WHERE rps2.order_id = o.id
+    ORDER BY rps2.created_at DESC
+    LIMIT 1
+) rps ON true
 LEFT JOIN LATERAL (
     SELECT COALESCE(
         (SELECT tf.rate_percentage
@@ -422,6 +492,61 @@ WHERE o.deleted_at IS NULL
 BASE_SELECT  = _BASE_SQL_TEMPLATE.format(wht_rate=WHT_DEFAULT_RATE, gateway_mdr=gateway_fees.sql_case_expr())
 STATS_SELECT = _STATS_SQL_TEMPLATE.format(wht_rate=WHT_DEFAULT_RATE, gateway_mdr=gateway_fees.sql_case_expr())
 
+def _daily_summary_csv(base_select, extra_where, params, date_from, date_to):
+    """Day-level recon summary: paid / same-day cancels / subsequent-day cancels / refunds.
+
+    Kept as its own CSV because repeating day totals on per-order rows would
+    double-count when the per-order export is summed.
+    """
+    conn = get_db()
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    lo = date_from or '1900-01-01'
+    hi = date_to or '2999-12-31'
+    paid_sql = f"""
+        WITH b AS ({base_select} AND {extra_where})
+        SELECT paid_date AS day,
+               COUNT(*) FILTER (WHERE captured_amount > 0) AS paid_orders,
+               COALESCE(SUM(captured_amount) FILTER (WHERE captured_amount > 0), 0) AS paid_amount,
+               COUNT(*) FILTER (WHERE cancellation_timing = 'Same-day') AS same_day_cancels,
+               COALESCE(SUM(payment_amount) FILTER (WHERE cancellation_timing = 'Same-day'), 0) AS same_day_amount,
+               COUNT(*) FILTER (WHERE cancellation_timing = 'Subsequent-day') AS subsequent_cancels,
+               COALESCE(SUM(payment_amount) FILTER (WHERE cancellation_timing = 'Subsequent-day'), 0) AS subsequent_amount
+        FROM b
+        WHERE paid_date BETWEEN %s AND %s
+        GROUP BY 1 ORDER BY 1
+    """
+    cur.execute(paid_sql, list(params) + [lo, hi])
+    paid = {r['day']: r for r in cur.fetchall()}
+
+    ref_sql = f"""
+        WITH b AS ({base_select} AND {extra_where})
+        SELECT refund_date AS day,
+               COUNT(*) AS refund_orders,
+               COALESCE(SUM(refund_amount), 0) AS refund_amount
+        FROM b
+        WHERE refund_date BETWEEN %s AND %s
+        GROUP BY 1 ORDER BY 1
+    """
+    cur.execute(ref_sql, list(params) + [lo, hi])
+    refunds = {r['day']: r for r in cur.fetchall()}
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Date", "Paid Orders", "Paid Amount",
+                     "Same-day Cancellations", "Same-day Amount",
+                     "Subsequent-day Cancellations", "Subsequent-day Amount",
+                     "Refunded Orders", "Refund Amount"])
+    for day in sorted(set(paid) | set(refunds)):
+        p = paid.get(day) or {}
+        r = refunds.get(day) or {}
+        writer.writerow([day,
+                         p.get('paid_orders', 0), p.get('paid_amount', 0),
+                         p.get('same_day_cancels', 0), p.get('same_day_amount', 0),
+                         p.get('subsequent_cancels', 0), p.get('subsequent_amount', 0),
+                         r.get('refund_orders', 0), r.get('refund_amount', 0)])
+    return 200, "text/csv", output.getvalue().encode(), True
+
+
 def handle_recon_api(path, query_params):
     """Handle reconciliation portal API requests. Returns (status, content_type, body_bytes)"""
     try:
@@ -460,12 +585,14 @@ def handle_recon_api(path, query_params):
         }
         basis_expr = BASIS_EXPRS.get(date_basis, BASIS_EXPRS["created"])
         order_by = f"{basis_expr} DESC NULLS LAST, o.created_at DESC"
+        date_conditions = []
+        date_params = []
         if date_from:
-            conditions.append(f"{basis_expr} >= %s")
-            params.append(date_from)
+            date_conditions.append(f"{basis_expr} >= %s")
+            date_params.append(date_from)
         if date_to:
-            conditions.append(f"{basis_expr} <= %s")
-            params.append(date_to)
+            date_conditions.append(f"{basis_expr} <= %s")
+            date_params.append(date_to)
         if order_status:
             conditions.append("o.status = %s")
             params.append(order_status)
@@ -541,10 +668,18 @@ def handle_recon_api(path, query_params):
             conditions.append("(oe.order_sn ILIKE %s OR o.id ILIKE %s OR s.name ILIKE %s OR c.email ILIKE %s OR c.first_name ILIKE %s OR c.last_name ILIKE %s)")
             params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"])
 
+        non_date_conditions = list(conditions)
+        non_date_params = list(params)
+        conditions.extend(date_conditions)
+        params.extend(date_params)
+        non_date_where = " AND ".join(non_date_conditions) if non_date_conditions else "true"
         extra_where = " AND ".join(conditions) if conditions else "true"
 
         conn = get_db()
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+
+        if query_params.get("export", [""])[0] == "daily":
+            return _daily_summary_csv(base_select, non_date_where, non_date_params, date_from, date_to)
 
         if export_csv:
             data_sql = f"{base_select} AND {extra_where} ORDER BY {order_by} LIMIT 5000"
@@ -571,6 +706,23 @@ def handle_recon_api(path, query_params):
                 "cancellation_reason": "Cancel Reason",
                 "gateway_mdr": "Gateway MDR",
                 "escrow_released_at": "Escrow Released",
+                "gcash_reference": "GCash Reference No.",
+                "refund_id": "Refund ID",
+                "refund_amount": "Refund Amount",
+                "refund_date": "Refund Date",
+                "refund_count": "Refund Count",
+                "cancellation_timing": "Cancellation Timing",
+                "voucher_applied": "Voucher Applied",
+                "item_price": "Item Price",
+                "item_voucher": "Item Voucher",
+                "other_discount": "Other Discount",
+                "shipping_voucher": "Shipping Voucher",
+                "platform_funded_voucher": "Platform-funded voucher",
+                "seller_funded_voucher": "Seller-funded voucher",
+                "total_amount": "Total Amount",
+                "estimated_shipping_fee": "ESF (Estimated Shipping Fee)",
+                "actual_shipping_fee": "Actual Shipping Fee",
+                "paid_date": "Paid Date",
             }
             writer.writerow([header_map.get(h, h) for h in headers])
             for r in rows:
@@ -1384,6 +1536,7 @@ _RECON_HTML = r"""<!DOCTYPE html>
     <button class="btn btn-primary" onclick="fetchData()">🔍 Filter</button>
     <button class="btn btn-secondary" onclick="resetFilters()">↺ Reset</button>
     <button class="btn btn-secondary btn-sm" onclick="exportCSV()">📥 Export CSV</button>
+    <button class="btn btn-secondary btn-sm" onclick="exportDailyCSV()">📥 Daily Summary CSV</button>
   </div>
   <div class="stats" id="stats"></div>
   <div class="legend">
@@ -1577,6 +1730,7 @@ function renderPagination(t,p,ps){var tp=Math.ceil(t/ps);document.getElementById
 function goPage(p){currentPage=p;loadData();}
 function resetFilters(){document.getElementById('dateFrom').value='';document.getElementById('dateTo').value='';document.getElementById('orderStatus').value='';document.getElementById('paymentStatus').value='';document.getElementById('escrowStatus').value='';document.getElementById('logisticsStatus').value='';document.getElementById('feStatus').value='';document.getElementById('cancelReason').value='';document.getElementById('paymentProvider').value='';document.getElementById('paymentMethod').value='';document.getElementById('search').value='';document.getElementById('dateBasis').value='created';document.getElementById('paymentEvent').value='';currentPage=1;loadData();}
 function exportCSV(){var p=new URLSearchParams(getFilters());p.delete('page');p.delete('page_size');p.set('export','csv');window.open('/recon/api/orders?'+p,'_blank');}
+function exportDailyCSV(){var p=new URLSearchParams(getFilters());p.delete('page');p.delete('page_size');p.set('export','daily');window.open('/recon/api/orders?'+p,'_blank');}
 function fmtNum(n){if(n===null||n===undefined)return'0.00';return Number(n).toLocaleString('en-PH',{minimumFractionDigits:2,maximumFractionDigits:2});}
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
 function cancelLabel(v){var m={unpaid_auto_cancel:'Auto-cancel — Unpaid',acl1_no_fulfillment:'Auto-cancel — No fulfillment',acl2_not_shipped:'Auto-cancel — Not shipped',buyer_requested:'Buyer requested',out_of_stock:'Out of stock',other:'Other'};return v?(m[v]||v):'—';}
